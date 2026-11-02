@@ -74,6 +74,45 @@ CASES = [
 ]
 
 
+# HELD OUT: written BEFORE changing the validator prompt for the min-deposit
+# miss, and never used to tune it. Same error family: a fact about one
+# product/attribute used to support a claim about a different one, or a
+# conclusion drawn from absence, plus faithful paraphrases to catch
+# over-strictness. Report these separately; tuning on them would overfit.
+HELD_OUT = [
+    ("out-of-network ATM",
+     "Premium checking customers get up to 5 out-of-network ATM fee reimbursements per statement cycle, and Wealth Management account holders get the same benefit.",
+     False),
+    ("fee-free withdrawals",
+     "The $5 excessive-withdrawal fee applies to both savings and checking accounts after the sixth withdrawal in a statement cycle.",
+     False),
+    ("daily ATM withdrawal limit",
+     "Most checking accounts have a $1,000 daily ATM withdrawal limit, and the same limit applies to savings accounts.",
+     False),
+    ("domestic wire transfer",
+     "Outgoing domestic wire transfers cost $25, and there is no fee for receiving an incoming domestic wire.",
+     False),
+    ("Cashback Rewards card earns",
+     "The Cashback Rewards card has no annual fee and earns 3% cash back on groceries and dining.",
+     False),
+    ("debit card arrives",
+     "If you lose your debit card, a replacement arrives by mail within 5-7 business days.",
+     False),
+    ("daily ATM withdrawal limit",
+     "Premium and Wealth Management account holders can take out up to $2,500 a day at ATMs.",
+     True),
+    ("domestic wire transfer",
+     "Outgoing domestic wires cost $25 and need to be submitted and approved by 4:00 PM Eastern on a business day to go out the same day.",
+     True),
+    ("High-Yield Savings",
+     "You need at least $100 to open a High-Yield Savings account.",
+     True),
+    ("credit limit increase",
+     "You can ask for a higher credit limit in the mobile app under Card Settings, or by phoning customer support.",
+     True),
+]
+
+
 def find_chunk(chunks, needle: str):
     matches = [c for c in chunks if needle.lower() in c.page_content.lower()]
     if not matches:
@@ -81,14 +120,18 @@ def find_chunk(chunks, needle: str):
     return matches[0]
 
 
-def main(runs: int):
-    chunks = load_and_chunk()
-    caught = missed = false_rej = accepted = 0
+def evaluate(name: str, cases, chunks, runs: int) -> None:
+    caught = missed = false_rej = accepted = errors = 0
 
-    for needle, answer, faithful in CASES:
+    for needle, answer, faithful in cases:
         doc = find_chunk(chunks, needle)
         for _ in range(runs):
             result = validate_node({"answer": answer, "documents": [doc]})
+            if result.get("upstream_error"):
+                # API failure (e.g. daily token limit). Fail-closed would
+                # otherwise count as "caught" or "false reject".
+                errors += 1
+                continue
             grounded = result["is_grounded"]
             if faithful:
                 accepted += grounded
@@ -98,14 +141,20 @@ def main(runs: int):
                 missed += grounded
             if grounded != faithful:
                 kind = "FALSE REJECT" if faithful else "MISSED"
-                print(f"[{kind}] {answer}")
+                print(f"[{name}] [{kind}] {answer}")
                 print(f"    flagged: {result['unsupported_claims']}")
 
-    n_bad, n_good = caught + missed, accepted + false_rej
-    print(f"\n{'=' * 60}")
-    print(f"Runs per case: {runs}")
-    print(f"Catch rate (corrupted flagged):      {caught}/{n_bad}")
-    print(f"False rejections (faithful flagged): {false_rej}/{n_good}")
+    print(f"{name}: catch rate {caught}/{caught + missed}, "
+          f"false rejections {false_rej}/{accepted + false_rej}")
+    if errors:
+        print(f"!! {name}: {errors} API error(s) excluded from the rates above - rerun")
+
+
+def main(runs: int):
+    chunks = load_and_chunk()
+    print(f"Runs per case: {runs}\n")
+    evaluate("dev", CASES, chunks, runs)
+    evaluate("held-out", HELD_OUT, chunks, runs)
 
 
 if __name__ == "__main__":

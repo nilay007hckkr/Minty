@@ -36,6 +36,7 @@ def run_graph(graph, query: str) -> dict:
     return {
         "answer": result.get("answer", ""),
         "sources": result.get("sources", []),
+        "upstream_error": bool(result.get("upstream_error")),
     }
 
 
@@ -75,6 +76,12 @@ def score_case(case: dict, result: dict) -> tuple[bool, str]:
     answer = result.get("answer", "")
     sources = result.get("sources", [])
     clean_answer = normalize(answer)
+
+    # An API failure (e.g. Groq's daily token limit) makes Minty fall back with
+    # no sources, which would otherwise score as a correct refusal on
+    # fallback/hard-negative cases. Never count it as a pass.
+    if result.get("upstream_error"):
+        return False, "upstream error (API failure) - rerun"
 
     if case["expect"] == "hard_negative":
         outcome = hard_negative_outcome(answer, sources)
@@ -135,6 +142,12 @@ def run_comparison():
             cells.append(f"{sum(r['passed'] for r in in_cat)}/{len(in_cat)}")
         score = f"{sum(r['passed'] for r in rows)}/{total}"
         print(f"{name:<48}{score:>8}" + "".join(f"{c:>15}" for c in cells))
+
+    errors = {n: sum(r.get("upstream_error", False) for r in rows) for n, rows in details.items()}
+    if any(errors.values()):
+        print("\n!! API ERRORS — these cases are scored as FAIL and the run is not valid:")
+        for name, n in errors.items():
+            print(f"   {name}: {n} case(s)")
 
     hard = [c for c in cases if c["expect"] == "hard_negative"]
     if hard:

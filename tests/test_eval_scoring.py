@@ -59,3 +59,11 @@ def test_eval_set_is_well_formed():
         if c["expect"] == "hard_negative":
             assert c["trap"] and not c["keywords"], c["query"]
     assert sum(c["expect"] == "hard_negative" for c in cases) >= 10
+
+
+@pytest.mark.parametrize("expect", ["fallback", "hard_negative"])
+def test_api_error_never_scores_as_a_refusal(expect):
+    case = {**HARD, "expect": expect}
+    result = {"answer": "I'm temporarily unable to answer...", "sources": [], "upstream_error": True}
+    passed, reason = score_case(case, result)
+    assert not passed and "upstream error" in reason

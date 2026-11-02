@@ -99,7 +99,7 @@ def test_validate_node_catches_ungrounded_answer(mock_get_chain):
     from app.nodes import validate_node
 
     mock_get_chain.return_value.invoke.return_value = ValidationResult(
-        unsupported_claims=["monthly fee is $10"], grounded=False
+        claims=[], unsupported_claims=["monthly fee is $10"], grounded=False
     )
 
     result = validate_node({"answer": "some answer", "documents": []})
@@ -113,7 +113,7 @@ def test_validate_node_fails_closed_on_contradictory_output(mock_get_chain):
     from app.nodes import validate_node
 
     mock_get_chain.return_value.invoke.return_value = ValidationResult(
-        unsupported_claims=["invented term"], grounded=True
+        claims=[], unsupported_claims=["invented term"], grounded=True
     )
 
     result = validate_node({"answer": "some answer", "documents": []})
@@ -308,3 +308,69 @@ def test_grade_node_judges_against_original_question_not_refined_query(mock_get_
 
     sent = mock_get_chain.return_value.invoke.call_args.args[0]
     assert sent["query"] == "what is the ATM limit"
+
+
+# --- validator: per-claim evidence, verified in code --------------------------
+
+SAVINGS_DOC = Document(
+    page_content="## What is the current APY on a standard savings account?\n"
+    "The standard savings account earns 2.10% APY on all balances. "
+    "There is no minimum balance required to start earning interest.",
+    metadata={"source": "sample_data/savings_accounts.md"},
+)
+
+
+def _validate_with(claims, grounded=True):
+    from app.nodes import validate_node
+    from app.schemas import ClaimCheck
+
+    result = ValidationResult(
+        claims=[ClaimCheck(**c) for c in claims], unsupported_claims=[], grounded=grounded
+    )
+    with patch("app.nodes.get_validate_chain") as chain:
+        chain.return_value.invoke.return_value = result
+        return validate_node({"answer": "a", "documents": [SAVINGS_DOC]})
+
+
+def test_validate_accepts_claim_with_real_verbatim_evidence():
+    out = _validate_with([{
+        "claim": "Standard savings pays 2.10% APY",
+        # different case/markdown/trailing punctuation still matches
+        "evidence": "the standard savings account earns 2.10% APY on all balances",
+        "same_meaning": True,
+    }])
+    assert out["is_grounded"] is True and out["unsupported_claims"] == []
+
+
+def test_validate_rejects_claim_whose_quote_is_not_in_sources():
+    out = _validate_with([{
+        "claim": "No minimum opening deposit",
+        "evidence": "There is no minimum opening deposit.",  # invented quote
+        "same_meaning": True,
+    }])
+    assert out["is_grounded"] is False
+    assert out["unsupported_claims"] == ["No minimum opening deposit"]
+
+
+def test_validate_rejects_real_quote_about_a_different_requirement():
+    out = _validate_with([{
+        "claim": "No minimum opening deposit",
+        "evidence": "There is no minimum balance required to start earning interest.",
+        "same_meaning": False,
+    }])
+    assert out["is_grounded"] is False
+
+
+def test_validate_rejects_claim_with_empty_evidence():
+    out = _validate_with([{"claim": "x", "evidence": "", "same_meaning": True}])
+    assert out["is_grounded"] is False
+
+
+@patch("app.nodes.get_validate_chain")
+def test_validation_api_failure_is_flagged_as_upstream_error(mock_get_chain):
+    import groq
+    from app.nodes import validate_node
+
+    mock_get_chain.return_value.invoke.side_effect = groq.APIConnectionError(request=MagicMock())
+    out = validate_node({"answer": "a", "documents": [SAVINGS_DOC]})
+    assert out["is_grounded"] is False and out["upstream_error"] is True

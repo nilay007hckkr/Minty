@@ -1,4 +1,6 @@
 import logging
+import re
+import unicodedata
 from functools import cache
 from typing import List
 
@@ -268,12 +270,34 @@ def validate_node(state: GraphState) -> dict:
         result = get_validate_chain().invoke({"context": context, "answer": answer})
     except LLM_ERRORS as e:
         logger.error(f"Validation API failed. Failing closed. Error: {e}")
-        return {"is_grounded": False, "unsupported_claims": []}
+        # upstream_error: the user gets "temporarily unavailable", not "couldn't
+        # verify", and evals can tell an outage from a real rejection.
+        return {"is_grounded": False, "unsupported_claims": [], "upstream_error": True}
 
     logger.debug(f"Validation: {result}")
-    # Fail closed if the two fields disagree (grounded=true but claims listed).
-    grounded = result.grounded and not result.unsupported_claims
-    return {"is_grounded": grounded, "unsupported_claims": result.unsupported_claims}
+    unsupported = list(result.unsupported_claims)
+    source_text = _normalize_for_quote(context)
+    for check in result.claims:
+        quote = _normalize_for_quote(check.evidence)
+        # The quote is verified in code: a claim counts as supported only if
+        # the model judged it the same fact AND its evidence really appears
+        # in the sources (so an invented "quote" can't vouch for anything).
+        if not (check.same_meaning and quote and quote in source_text):
+            if check.claim not in unsupported:
+                unsupported.append(check.claim)
+
+    # Fail closed if the fields disagree (grounded=true but claims listed).
+    grounded = result.grounded and not unsupported
+    return {"is_grounded": grounded, "unsupported_claims": unsupported}
+
+
+def _normalize_for_quote(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).lower()
+    text = re.sub(r"[‘’]", "'", text)
+    text = re.sub(r"[“”]", '"', text)
+    text = re.sub(r"[*_#`]", "", text)  # markdown the model may copy or drop
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.strip(" .\"'")
 
 
 def fallback_node(state: GraphState) -> dict:

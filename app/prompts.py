@@ -67,6 +67,16 @@ validate_prompt = ChatPromptTemplate.from_template(
     the source documents. Treat a claim as unsupported if it adds a detail, condition,
     or definition the sources do not contain, even if it sounds plausible.
 
+    A fact supports a claim only if it is about the SAME thing: the same product or
+    account, the same action, and the same kind of requirement, limit, or fee.
+    Requirements that sound alike are still different things (e.g. a balance needed to
+    earn something, a deposit needed to open something, a fee charged for something).
+    A statement about one never supports a claim about another. For example, "no fee
+    for transfers made online" does NOT support "no fee for transfers made by phone",
+    and "no minimum to qualify for the discount" does NOT support "no minimum to sign up".
+    Likewise, the sources not mentioning something does NOT support a claim that it
+    doesn't exist or is free.
+
     Do NOT flag:
     - wording or paraphrase differences (e.g. "open a new checking account" vs
       "open a checking account"),
