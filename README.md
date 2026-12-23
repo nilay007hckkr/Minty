@@ -43,7 +43,7 @@ This project's graph adds a corrective step for each of those failure modes, and
 
 ### Baseline comparison
 
-Rather than just claim this architecture is better than naive RAG, I built two stripped-down versions of the same graph — reusing the exact same node functions, just fewer of them — and ran the identical 12-question eval set against all three:
+Rather than just claim this architecture is better than naive RAG, I built two stripped-down versions of the same graph — reusing the exact same node functions, just fewer of them — and ran the same original 12 questions (8 answerable, 4 out of scope) against all three. `tests/eval_set.json` has since grown to 24 cases with 12 hard negatives; those are reported separately under [Evaluation](#evaluation).
 
 | System | Score | What actually happens |
 |---|---|---|
@@ -52,6 +52,8 @@ Rather than just claim this architecture is better than naive RAG, I built two s
 | Minty (full pipeline) | 12/12 | Classification rejects all 4 out-of-scope queries before retrieval runs; all 8 in-scope questions answered and validated. |
 
 Identical scores across 3 runs on 2026-10-06, with the same 4 baseline failures each time. **On this eval set the whole gap between Minty and the baselines is scope handling.** All three systems answer the 8 in-scope questions. The grading and validation steps don't show up in these numbers; their value is measured separately (see [Evaluation](#evaluation)).
+
+**What this comparison can and can't show.** The scorer passes an out-of-scope case only when no sources come back, and both baselines always return sources, so they cannot pass those 4 cases by construction: 8/12 is their ceiling on this set. The table therefore shows that a scope check is needed. It does not show that grading or validation beat the baselines; the hard-negative cases below are the fairer test of that, because they are scored on the answer text for every system.
 
 **How the account-opening failure was fixed (and why it was a chunking bug, not a reranker bug).** An earlier version scored Minty 11/12 and the reranked baseline 7/12. Both missed `"how do I open a new checking account"`. The cross-encoder ranked the chunk listing the ID/SSN/$50 requirements 4th of 6, so the top-3 cut dropped it. The obvious fix would have been raising `top_n`. Inspecting the chunks showed the real cause: `MarkdownHeaderTextSplitter` strips headers by default. So the chunk text never contained its own question ("What documents do I need to open a checking account?"), and that heading lived only in metadata, invisible to both the embedder and the cross-encoder. With headers kept in the chunk text, the target chunk for **every** in-scope eval question ranks #1 in both vector search and reranking. The account-opening chunk went from a cross-encoder score of −7.44 (rank 4) to +5.19 (rank 1). `top_n` stays at 3. The baselines share the same chunks, so the reranked baseline improved too (7 → 8).
 
@@ -170,6 +172,8 @@ static/
 sample_data/               Sample banking FAQ content (ATM fees, accounts, cards, wire transfers)
 tests/
   test_graph.py            Mocked-LLM unit tests (no network calls)
+  test_api.py              API tests: cache keys, input limits, Redis-down fallbacks, history trimming, index sync
+  test_eval_scoring.py     Tests for the hard-negative scoring (refused / acknowledged / answered) and eval-set format
   eval_set.json            Hand-built eval questions + expected outcomes
   run_eval.py              Live eval harness (invokes the graph directly, real Groq calls)
   run_comparison_eval.py   Runs eval_set.json directly against naive/reranked/full graphs
@@ -178,6 +182,7 @@ tests/
   ci.yml                  pytest + Docker build on push/PR
 Dockerfile
 docker-compose.yml
+LICENSE
 ```
 
 ## Getting started
@@ -236,16 +241,18 @@ This isn't cosmetic — it directly replaces a debugging workflow this project r
 
 ## Evaluation
 
-**12/12 in each of 3 runs** on a hand-built 12-question set covering all four sample FAQ topics plus four deliberately out-of-scope queries. See [Baseline comparison](#baseline-comparison) above for how this compares against naive and reranked-only RAG on the same questions. An earlier version was nondeterministic across runs (it once also refused the ATM-limit question); the current pipeline was stable across these 3 runs. Twelve questions still can't detect a small false-refusal rate.
+**12/12 in each of 3 runs** (2026-10-06) on the original hand-built 12-question set covering all four sample FAQ topics plus four deliberately out-of-scope queries. See [Baseline comparison](#baseline-comparison) above for how this compares against naive and reranked-only RAG on the same questions. An earlier version was nondeterministic across runs (it once also refused the ATM-limit question); the current pipeline was stable across these 3 runs. Twelve questions still can't detect a small false-refusal rate.
 
-**Validator in isolation** (`tests/run_validator_eval.py`). This tests the self-verification risk: gpt-oss-120b both writes and checks the answer. There are 14 hand-written answers over real KB chunks, 7 faithful (several deliberately paraphrased) and 7 corrupted (wrong amount or time, an invented condition such as "waived for savings holders", an invented requirement such as "proof of address", "fixed" vs "variable" rate). Two runs each:
+**Hard negatives** (added after the runs above). 12 questions that sound in scope but whose answer is not in the KB, each sitting next to a fact that could be misapplied: for example the international wire fee when only the domestic fee is documented, or the minimum opening deposit for a standard savings account when $50 is the checking-account figure. `tests.run_comparison_eval` scores each answer as *refused* (fell back with no sources), *acknowledged* (answered but said the KB doesn't cover it) or *answered* (asserted something the KB doesn't support), for all three systems. Phrase matching can be fooled: an answer can admit the gap and then conclude from it anyway ("doesn't mention a fee, so there is no fee"). In the first manual review, 3 of 36 hard-negative answers did that, so full answers are saved for manual review. Per-system results on this set are not published here yet.
 
-| Metric | Result |
+**Validator in isolation** (`tests/run_validator_eval.py`). This tests the self-verification risk: gpt-oss-120b both writes and checks the answer. The published run used 14 hand-written answers over real KB chunks, 7 faithful (several deliberately paraphrased) and 7 corrupted (wrong amount or time, an invented condition such as "waived for savings holders", an invented requirement such as "proof of address", "fixed" vs "variable" rate), each checked in 2 runs:
+
+| Metric | Result (per run, 2 runs) |
 |---|---|
-| Catch rate (corrupted answers flagged) | 14/14 |
-| False rejections (faithful answers flagged) | 0/14 |
+| Catch rate (corrupted answers flagged) | 7/7 in each run |
+| False rejections (faithful answers flagged) | 0/7 in each run |
 
-That is encouraging but small. The corruptions are single, fairly blatant edits. Subtler errors, such as a correct number attached to the wrong account type, are the next thing to test.
+That is encouraging but small. The corruptions are single, fairly blatant edits. The case list has since grown to 16 (8 faithful, 8 corrupted). The new corrupted case is subtler: it claims there is no minimum opening deposit for a standard savings account, mixing up the opening-deposit and minimum-balance rules, and the validator missed it when it was added. The table above has not been re-run on the 16-case set yet.
 
 Things worth calling out honestly rather than just quoting the number:
 
@@ -257,7 +264,7 @@ Run it yourself: `uv run python -m tests.run_eval` (invokes the graph directly �
 
 ## Known limitations
 
-- **A 12-question eval set is directionally useful but not statistically rigorous.** It's enough to catch real regressions and demonstrate the corrective-RAG mechanisms working end-to-end, but not enough to make strong quantitative claims (e.g. proper Recall@K/NDCG would need a much larger, labeled query set — a reasonable next step, not attempted here given project scope).
+- **The published results use small sets (12 questions, plus 14 validator answers) and are directionally useful but not statistically rigorous.** A 12 vs 8 difference is 4 questions, and the baselines' 8 is a ceiling set by the scorer (see [Baseline comparison](#baseline-comparison)). It's enough to catch real regressions and demonstrate the corrective-RAG mechanisms working end-to-end, but not enough to make strong quantitative claims (e.g. proper Recall@K/NDCG would need a much larger, labeled query set — a reasonable next step, not attempted here given project scope).
 - **The response cache is exact-match on a normalized question, not semantic.** It was originally a semantic cache (embedding cosine ≥ 0.92), but that served wrong answers: "minimum age to open an account" vs "**maximum** age…" scored 0.970, so a question the KB can't answer got the "18 or older" answer. Embeddings don't reliably separate antonyms, negation, or one-word qualifiers (domestic vs international scored 0.914), and no threshold separates those from real paraphrases. Keys now ignore case, punctuation and filler words ("what's the…" = "what is the…") but keep every content word and word order. The trade-off is fewer hits on loose paraphrases, in exchange for never answering a different question.
 - **The cache is shared, not session-scoped.** Deliberate: the content is universal factual information (fee schedules, hours), so caching across all users maximizes hit rate. This would be the wrong design the moment the system needed to answer anything account-specific or personalized.
 - **Generation/validation can be sensitive to unusual query phrasing**, even when the underlying content exists — a vaguely-phrased question can occasionally trip the groundedness validator into declining an answer a more precisely-phrased version would pass.
@@ -268,10 +275,10 @@ Run it yourself: `uv run python -m tests.run_eval` (invokes the graph directly �
 
 ## Roadmap
 
-- [ ] Expand the eval set (30-50 queries across in-domain/ambiguous/adversarial/unanswerable categories) with proper retrieval metrics (Recall@K, MRR) — would need labeled ground-truth relevance per query, not attempted yet given project scope
+- [ ] Expand the eval set (30-50 queries across in-domain/ambiguous/adversarial/unanswerable categories) with proper retrieval metrics (Recall@K, MRR). In progress: 24 cases so far (12 hard negatives added); retrieval metrics and published hard-negative results not done yet
 - [ ] GitHub Actions step to also run the live eval harness on a schedule (not every push, given API cost)
 - [ ] Session-aware caching if the assistant ever needs to handle account-specific queries
-- [ ] Harder validator test cases (correct facts attached to the wrong product/account type, multi-claim corruptions)
+- [ ] Harder validator test cases (correct facts attached to the wrong product/account type, multi-claim corruptions). Started: one subtle opening-deposit case added, which the validator currently misses
 - [ ] Considered typed-decision models (e.g. TypeSafe AI's System One Models) as a potential fit for the classify/grade nodes — not integrated given their very recent (Sept 2026) release and lack of production track record
 - [ ] LangSmith-based automated evaluators (currently the eval harness is a standalone script; LangSmith supports running evals as part of the traced pipeline itself)
 
